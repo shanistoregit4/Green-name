@@ -1,0 +1,7 @@
+# Craftland UDP bot v12 - dependencies for Railway hosting.
+# These are the exact versions tested with the bot (2026-11-30).
+Flask==3.1.3
+requests==2.34.2
+pycryptodome==4.6.0
+urllib3==2.0.7
+cryptography==44.0.0
