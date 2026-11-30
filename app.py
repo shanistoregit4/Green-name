@@ -476,7 +476,19 @@ def parse_login_data_response(raw):
     }
 
 def login_account(uid, password):
-    """Token grant -> MajorLogin -> GetLoginData. Returns dict or None."""
+    """Token grant -> MajorLogin -> GetLoginData. Returns dict or None.
+    Never raises: any error returns None so the caller can count it as a
+    login failure and retry, instead of the account thread dying silently
+    (which left the account "active" on the dashboard but dead, never
+    online, never sending a search packet)."""
+    try:
+        return _login_account_inner(uid, password)
+    except Exception as e:
+        log(f"Login error for {uid}: {e}")
+        return None
+
+
+def _login_account_inner(uid, password):
     access_token, open_id = token_grant(uid, password)
     if not access_token:
         return None
@@ -537,12 +549,20 @@ def build_auth_packet(uid, server_time, jwt, tcp_key, tcp_iv, port):
     hdr += len(ct).to_bytes(4, "big")
     return hdr + ct
 
+# Per-socket leftover bytes from a TCP frame that arrived split across
+# two reads. read_tcp_messages keeps a partial frame here so the next read
+# completes it instead of throwing it away (the old code used a local
+# buffer, so a split match reply was lost and the search timed out).
+_TCP_LEFTOVER = {}
+
+
 def read_tcp_messages(sock, timeout=1.0):
     """Read S->C stream: 2-byte opcode + 3-byte BE length + payload.
     Returns list of (opcode, payload). opcode is the full 2-byte value
-    (e.g. 0x0e00, 0x1200)."""
+    (e.g. 0x0e00, 0x1200). A frame that arrives split is kept in
+    _TCP_LEFTOVER and completed on the next call for the same socket."""
     sock.settimeout(timeout)
-    buf = b""
+    buf = _TCP_LEFTOVER.pop(sock, b"")
     msgs = []
     try:
         while True:
@@ -564,6 +584,13 @@ def read_tcp_messages(sock, timeout=1.0):
             sock.settimeout(None)
         except Exception:
             pass
+    # Keep a partial frame for the next read (do not throw it away).
+    # Safety cap: a leftover over 1MB is garbage, discard it.
+    if buf:
+        if len(buf) > 1000000:
+            buf = b""
+        else:
+            _TCP_LEFTOVER[sock] = buf
     return msgs
 
 def send_lobby_packet(sock, opcode, plaintext, tcp_key, tcp_iv):
@@ -770,6 +797,7 @@ def _close_lobby(sock, sock2, stop):
     for s in (sock, sock2):
         if s is None:
             continue
+        _TCP_LEFTOVER.pop(s, None)
         try:
             s.close()
         except Exception:
@@ -1746,6 +1774,7 @@ def play_match(info, match, map_code_36):
 # ChooseRegion (PK). Call generate_single_account("PK", "shani", "pak").
 # ======================================================================
 import os, sys, time, threading, json, random, requests, re, codecs, base64, hmac, hashlib, string, logging
+import queue
 from datetime import datetime, timezone
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
@@ -2722,7 +2751,7 @@ a{color:var(--accent)}
 </div>
 <div class="card">
 <h2>Accounts</h2>
-<table><thead><tr><th>UID</th><th>Name</th><th>Status</th><th>Matches</th><th>Success</th><th>Login fails</th><th>Search fails</th><th>Deleted reason</th></tr></thead>
+<table><thead><tr><th>Account ID</th><th>Name</th><th>Status</th><th>Matches</th><th>Success</th><th>Login fails</th><th>Search fails</th><th>Deleted reason</th></tr></thead>
 <tbody id="acctbody"></tbody></table>
 </div>
 </div>
@@ -2751,9 +2780,10 @@ function refresh(){
     }
     const tb=document.getElementById('acctbody'); tb.innerHTML='';
     for (const a of s.accounts) {
+      if (a.status !== 'active') continue;  // failed/deleted accounts: only the Deleted count shows them
       const tr=document.createElement('tr');
       const badge = a.status === 'active' ? '<span class="badge active">active</span>' : '<span class="badge deleted">deleted</span>';
-      tr.innerHTML='<td>'+a.uid+'</td><td>'+(a.name||'')+'</td><td>'+badge+'</td><td>'+a.matches+'</td><td>'+a.successes+'</td><td>'+a.login_fails+'</td><td>'+a.search_fails+'</td><td>'+(a.deleted_reason||'')+'</td>';
+      tr.innerHTML='<td>'+(a.account_id||'')+'</td><td>'+(a.name||'')+'</td><td>'+badge+'</td><td>'+a.matches+'</td><td>'+a.successes+'</td><td>'+a.login_fails+'</td><td>'+a.search_fails+'</td><td>'+(a.deleted_reason||'')+'</td>';
       tb.appendChild(tr);
     }
   });
@@ -2788,13 +2818,14 @@ def create_accounts_until(count, name_prefix, password_prefix, shutdown):
 
 def _manager_loop(map_code, account_limit, success_target, name_prefix,
                   password_prefix, shutdown):
-    """Two phases. Phase 1: create ALL `account_limit` accounts first,
-    trying again and again until all are created, and only then move on.
-    Phase 2: start one match thread per account and keep the limit filled:
-    a slot whose account fails login 3x in a row or times out on search
-    5x in a row is deleted and a new account is created (again, retrying
-    until it exists) to fill the limit. Stops when the success target is
-    reached or the shutdown event is set."""
+    """Two phases. Phase 1: reuse old accounts and create only the
+    shortfall, trying again and again until all are ready, and only then
+    move on. Phase 2: start one match thread per account and keep the limit
+    filled: a slot whose account fails login 3x in a row or times out on
+    search 5x in a row is deleted, and a new account is created in a
+    background thread to fill the limit (the manager never blocks on
+    creation, so surviving accounts keep playing). Stops when the success
+    target is reached or the shutdown event is set."""
     with STATS_LOCK:
         # A new run starts fresh: clear the previous run's numbers and
         # accounts, so the dashboard shows only this run (otherwise the old
@@ -2822,6 +2853,28 @@ def _manager_loop(map_code, account_limit, success_target, name_prefix,
         # reused on the next run; a new account is created only to fill
         # the shortfall or to replace a deleted one (see Phase 1).
     slots = []
+    pending = queue.Queue()   # accounts the background creation finished
+    creating = {"thread": None}  # the one background creation thread, if any
+
+    def _fill_async(need):
+        """Create `need` accounts in a background thread (retrying until
+        they exist) and queue them for the manager to start. Never blocks
+        the manager loop."""
+        def _run():
+            try:
+                created = create_accounts_until(need, name_prefix,
+                                                 password_prefix, shutdown)
+            except Exception as e:
+                log(f"Background creation error: {e}")
+                created = []
+            for acc in created:
+                pending.put(acc)
+            if created:
+                log(f"Background creation finished: {len(created)} account(s) ready")
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        creating["thread"] = t
+        return t
 
     def start_slot(acc):
         slot = {"acc": acc, "thread": None, "dead_reason": ""}
@@ -2869,13 +2922,26 @@ def _manager_loop(map_code, account_limit, success_target, name_prefix,
                       if a.get("status") == "active"][:account_limit]
         for acc in to_run:
             start_slot(acc)
-        # ---- Phase 2: monitor + replace ----
+        # ---- Phase 2: monitor + replace (creation in the background) ----
+        # The manager never waits for account creation here. A dead account
+        # is marked deleted, and the shortfall is filled by a background
+        # thread; the surviving accounts keep playing matches meanwhile.
+        # This fixes the hang where, if all accounts died and creation was
+        # failing/slow, the manager sat in create_accounts_until forever
+        # and the bot did zero matches.
         while not shutdown.is_set():
             with STATS_LOCK:
                 if STATS["target"] > 0 and STATS["success"] >= STATS["target"]:
                     log(f"Success target reached ({STATS['success']}/{STATS['target']}) - stopping all")
                     shutdown.set()
                     break
+            # Start any accounts the background creation thread finished.
+            while True:
+                try:
+                    new_acc = pending.get_nowait()
+                except queue.Empty:
+                    break
+                start_slot(new_acc)
             # Remove finished slots; mark the ones that died from the two
             # replace rules as deleted.
             for slot in list(slots):
@@ -2889,14 +2955,18 @@ def _manager_loop(map_code, account_limit, success_target, name_prefix,
                         with STATS_LOCK:
                             STATS["deleted"] += 1
                             STATS["replaced"] += 1
-                        log(f"Account {acc['uid']} deleted ({reason}) - creating a replacement...")
-                        # Create the replacement fully before starting it.
-                        repl = create_accounts_until(1, name_prefix,
-                                                      password_prefix, shutdown)
-                        for new_acc in repl:
-                            start_slot(new_acc)
-                        if repl:
-                            log(f"Replacement created, {len(slots)} running")
+                        log(f"Account {acc['uid']} deleted ({reason}) - a replacement will be created in the background")
+            # Fill the shortfall in the background (non-blocking). Only one
+            # creation thread runs at a time.
+            alive = len([s for s in slots if s["thread"].is_alive()])
+            need = account_limit - alive
+            ct = creating.get("thread")
+            if need > 0 and not shutdown.is_set() and (ct is None or not ct.is_alive()):
+                if alive == 0:
+                    log(f"No accounts running - creating {need} replacement account(s) in the background...")
+                else:
+                    log(f"Creating {need} replacement account(s) in the background...")
+                _fill_async(need)
             shutdown.wait(2.0)
     finally:
         for slot in slots:
@@ -2994,7 +3064,14 @@ def run_account(acc, map_code, total_wanted, shutdown):
         info = None
         sock = sock2 = stop = None
         while acc["login_fails"] < 3 and not shutdown.is_set():
-            info = login_account(uid, password)
+            try:
+                info = login_account(uid, password)
+            except Exception as e:
+                # login_account should not raise (it returns None), but if
+                # it ever does, count it as a login failure instead of
+                # letting the account thread die silently.
+                log(f"LOGIN ERROR (exception): {e}")
+                info = None
             if not info:
                 acc["login_fails"] += 1
                 with STATS_LOCK:
@@ -3006,7 +3083,11 @@ def run_account(acc, map_code, total_wanted, shutdown):
                 shutdown.wait(5.0)
                 continue
             log("LOGIN OK")
-            sock, sock2, stop = setup_lobby(info)
+            try:
+                sock, sock2, stop = setup_lobby(info)
+            except Exception as e:
+                log(f"LOBBY SETUP ERROR (exception): {e}")
+                sock = sock2 = stop = None
             if sock is None:
                 acc["login_fails"] += 1
                 with STATS_LOCK:
@@ -3043,8 +3124,8 @@ def run_account(acc, map_code, total_wanted, shutdown):
                         STATS["search_timeouts"] += 1
                     log(f"No match in 15s, searching again in 5s "
                         f"(consecutive failures: {acc['search_fails']})")
-                    if acc["search_fails"] >= 5:
-                        log("No match 5 times in a row - deleting account")
+                    if acc["search_fails"] >= 10:
+                        log("No match 10 times in a row - deleting account")
                         return "search_failed"
                     if acc["search_fails"] == 3:
                         # Lobby may be dead - reconnect it once, keep counting.
