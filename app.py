@@ -2532,7 +2532,7 @@ STATS = {
     "account_limit": 0,
     "map_code": "",
 }
-DASH_PORT = 5000
+DASH_PORT = int(os.environ.get("PORT", 5000))  # Railway sets $PORT; local default 5000
 
 
 def _classify_reason(reason):
@@ -2743,7 +2743,12 @@ function refresh(){
     document.getElementById('active').textContent=s.accounts.filter(a=>a.status==='active').length;
     const pct = s.target > 0 ? Math.min(100, Math.round(s.success / s.target * 100)) : 0;
     document.getElementById('barfill').style.width = pct + '%';
-    document.getElementById('progresstext').textContent = s.target > 0 ? (pct + '% of target') : 'No success target set (runs until stopped)';
+    if (s.phase === 'creating') {
+      const activeNow = s.accounts.filter(a=>a.status==='active').length;
+      document.getElementById('progresstext').textContent = 'Creating accounts: ' + activeNow + ' / ' + s.account_limit + ' ready (matches start after all are ready)';
+    } else {
+      document.getElementById('progresstext').textContent = s.target > 0 ? (pct + '% of target') : 'No success target set (runs until stopped)';
+    }
     const tb=document.getElementById('acctbody'); tb.innerHTML='';
     for (const a of s.accounts) {
       const tr=document.createElement('tr');
@@ -2791,12 +2796,31 @@ def _manager_loop(map_code, account_limit, success_target, name_prefix,
     until it exists) to fill the limit. Stops when the success target is
     reached or the shutdown event is set."""
     with STATS_LOCK:
+        # A new run starts fresh: clear the previous run's numbers and
+        # accounts, so the dashboard shows only this run (otherwise the old
+        # run's 100 accounts / matches would still show while the new run
+        # is in its 'creating' phase, which looks stuck).
         STATS["running"] = True
         STATS["phase"] = "creating"
         STATS["started_at"] = datetime.now().isoformat()
         STATS["target"] = success_target
         STATS["account_limit"] = account_limit
         STATS["map_code"] = map_code
+        STATS["success"] = 0
+        STATS["total_matches"] = 0
+        STATS["end_103"] = 0
+        STATS["end_2000_silence"] = 0
+        STATS["end_180s_cap"] = 0
+        STATS["end_idle"] = 0
+        STATS["end_other"] = 0
+        STATS["login_failures"] = 0
+        STATS["search_timeouts"] = 0
+        STATS["created"] = 0
+        STATS["deleted"] = 0
+        STATS["replaced"] = 0
+        # NOTE: the accounts pool is NOT cleared here. Old accounts are
+        # reused on the next run; a new account is created only to fill
+        # the shortfall or to replace a deleted one (see Phase 1).
     slots = []
 
     def start_slot(acc):
@@ -2812,16 +2836,38 @@ def _manager_loop(map_code, account_limit, success_target, name_prefix,
         return slot
 
     try:
-        # ---- Phase 1: create ALL accounts first ----
-        log(f"Creating {account_limit} account(s) - matches start only after all are ready...")
-        created = create_accounts_until(account_limit, name_prefix,
-                                         password_prefix, shutdown)
-        if shutdown.is_set():
-            return
-        log(f"All {len(created)} account(s) created - starting matches now.")
+        # ---- Phase 1: reuse old accounts, create only the shortfall ----
+        # Old accounts (status active) are tried again. A new account is
+        # created only if there are fewer active accounts than the limit
+        # (first run, or accounts deleted by the failure rules). A deleted
+        # account is never reused.
+        with STATS_LOCK:
+            old_active = [a for a in STATS["accounts"]
+                          if a.get("status") == "active"]
+            # Clean slate for this run (keep uid/password/name/status).
+            for a in old_active:
+                a["matches"] = 0
+                a["successes"] = 0
+                a["login_fails"] = 0
+                a["search_fails"] = 0
+                a["end_reasons"] = {}
+        need = account_limit - len(old_active)
+        if need > 0:
+            log(f"Reusing {len(old_active)} old account(s), creating {need} new one(s) to reach {account_limit}...")
+            created = create_accounts_until(need, name_prefix,
+                                             password_prefix, shutdown)
+            if shutdown.is_set():
+                return
+            log(f"Created {len(created)} new account(s) - starting matches now.")
+        else:
+            log(f"Reusing {len(old_active)} old account(s) - no new accounts needed, starting matches now.")
         with STATS_LOCK:
             STATS["phase"] = "playing"
-        for acc in created:
+            # The accounts to run this time: old active ones (up to the
+            # limit) plus any newly created ones.
+            to_run = [a for a in STATS["accounts"]
+                      if a.get("status") == "active"][:account_limit]
+        for acc in to_run:
             start_slot(acc)
         # ---- Phase 2: monitor + replace ----
         while not shutdown.is_set():
